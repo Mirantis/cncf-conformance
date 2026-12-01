@@ -14,7 +14,13 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 
 print_usage() {
   cat <<USAGE
-Usage: $0 --cluster-env FILE --out DIR [--suite-sha SHA]
+Usage: $0 --cluster-env FILE --out DIR [--suite-sha SHA] [--cache DIR]
+       $0 --fetch-only --cache DIR [--suite-sha SHA]
+
+--fetch-only downloads everything the run needs from the network (suite source,
+Go modules, gotestsum, release manifests, Helm charts) into the cache, with
+retries, and exits; run.sh calls it before provisioning so a download failure
+costs no cluster. A run with --cache reuses the cache and installs only from it.
 
 Ensures a GPU is allocatable on every node in GPU_NODES (installs the NVIDIA GPU
 Operator only if it is not), installs the test prerequisites (cert-manager,
@@ -31,31 +37,42 @@ USAGE
 CLUSTER_ENV=''
 OUT=''
 SUITE_SHA_OVERRIDE=''
+CACHE=''
+FETCH_ONLY=n
 
 while [ $# -gt 0 ]; do
   case "$1" in
   --cluster-env) CLUSTER_ENV=$2; shift 2 ;;
   --out) OUT=$2; shift 2 ;;
   --suite-sha) SUITE_SHA_OVERRIDE=$2; shift 2 ;;
+  --cache) CACHE=$2; shift 2 ;;
+  --fetch-only) FETCH_ONLY=y; shift ;;
   -h | --help) print_usage; exit 0 ;;
   *) echo "Unknown argument: $1" >&2; print_usage >&2; exit 2 ;;
   esac
 done
 
-[ -n "$CLUSTER_ENV" ] && [ -f "$CLUSTER_ENV" ] || die '--cluster-env FILE is required' 2
-[ -n "$OUT" ] || die '--out DIR is required' 2
-require_tools kubectl helm go jq git
-
+require_tools helm go jq git curl
 load_versions
 [ -z "$SUITE_SHA_OVERRIDE" ] || SUITE_SHA=$SUITE_SHA_OVERRIDE
-# shellcheck source=/dev/null
-. "$CLUSTER_ENV"
-: "${KUBECONFIG:?cluster.env must set KUBECONFIG}"
-: "${GPU_NODE:?cluster.env must set GPU_NODE for the ai suite}"
-# Optional keys: every GPU node (default: GPU_NODE alone) and a sandboxed RuntimeClass.
-read -r -a GPU_NODE_LIST <<<"${GPU_NODES:-$GPU_NODE}"
-SANDBOX_RUNTIME_CLASS=${SANDBOX_RUNTIME_CLASS:-}
-export KUBECONFIG
+WORK=$(mktemp -d)
+CACHE=${CACHE:-$WORK/cache}
+mkdir -p "$CACHE"
+CACHE=$(cd "$CACHE" && pwd)
+
+if [ "$FETCH_ONLY" = n ]; then
+  [ -n "$CLUSTER_ENV" ] && [ -f "$CLUSTER_ENV" ] || die '--cluster-env FILE is required' 2
+  [ -n "$OUT" ] || die '--out DIR is required' 2
+  require_tools kubectl
+  # shellcheck source=/dev/null
+  . "$CLUSTER_ENV"
+  : "${KUBECONFIG:?cluster.env must set KUBECONFIG}"
+  : "${GPU_NODE:?cluster.env must set GPU_NODE for the ai suite}"
+  # Optional keys: every GPU node (default: GPU_NODE alone) and a sandboxed RuntimeClass.
+  read -r -a GPU_NODE_LIST <<<"${GPU_NODES:-$GPU_NODE}"
+  SANDBOX_RUNTIME_CLASS=${SANDBOX_RUNTIME_CLASS:-}
+  export KUBECONFIG
+fi
 
 GPU_READY_TIMEOUT=${GPU_READY_TIMEOUT:-1200}
 SUITE_TIMEOUT=${SUITE_TIMEOUT:-75m}
@@ -65,12 +82,11 @@ GATEWAY_CLASS=agentgateway-clusterip
 HPA_METRIC=ai_conformance_hpa_queue_depth
 SUBMISSION="$OUT/submission"
 DEBUG="$OUT/debug"
-WORK=$(mktemp -d)
 GPU_OPERATOR_STATE=''
 SUITE_RC=''
 SUITE_ARGS=()
 
-mkdir -p "$SUBMISSION" "$DEBUG"
+[ "$FETCH_ONLY" = y ] || mkdir -p "$SUBMISSION" "$DEBUG"
 
 collect_suite_state() {
   local dir="$DEBUG/cluster-state"
@@ -101,7 +117,7 @@ on_exit() {
   trap - EXIT
   set +e
   stage_abort "$rc"
-  collect_suite_state
+  [ "$FETCH_ONLY" = y ] || collect_suite_state
   rm -rf "$WORK"
   exit "$rc"
 }
@@ -146,47 +162,81 @@ ensure_gpu() {
   GPU_OPERATOR_STATE=installed
   mkdir -p "$DEBUG/helm-values"
   cp "$HERE/manifests/gpu-operator-values.yaml" "$DEBUG/helm-values/"
-  wait_for 120 helm repo add nvidia https://helm.ngc.nvidia.com/nvidia --force-update >/dev/null
-  helm_install gpu-operator nvidia/gpu-operator -n gpu-operator --create-namespace \
-    --version "$GPU_OPERATOR_VERSION" -f "$HERE/manifests/gpu-operator-values.yaml"
+  helm_install gpu-operator "$CACHE/charts/gpu-operator" -n gpu-operator --create-namespace \
+    -f "$HERE/manifests/gpu-operator-values.yaml"
   wait_for "$GPU_READY_TIMEOUT" gpu_capacity_is_one
   wait_for 300 gpu_validator_ready
   gpu_stable validator || die "nvidia.com/gpu on ${GPU_NODE_LIST[*]} did not stay allocatable for 30 s after the validator reported Ready"
   kubectl -n gpu-operator get pods -o wide
 }
 
-# apply_url URL — kubectl apply --server-side a release manifest, downloaded with
-# retries first: kubectl reads URLs once, and GitHub release downloads sometimes
-# fail transiently (seen: HTTP 618 for the cert-manager manifest on a runner).
-apply_url() {
-  local file="$WORK/manifest-$RANDOM.yaml"
-  curl --proto '=https' --tlsv1.2 --retry 5 --retry-all-errors -sSfLo "$file" "$1"
-  kubectl apply --server-side --force-conflicts -f "$file" >/dev/null
+# ---------- downloads ----------
+# Everything fetched from the network happens here, with retries, so that a
+# transient download error (GitHub release assets have returned HTTP 618 to CI
+# runners) fails the run before any cluster exists, not halfway through it.
+
+fetch_file() { # URL FILE
+  [ -s "$2" ] || curl --proto '=https' --tlsv1.2 --retry 5 --retry-all-errors --retry-delay 10 -sSfLo "$2" "$1"
 }
 
-# helm_install RELEASE CHART ARGS... — helm upgrade --install, logging one status line.
-# OCI pulls print "Pulled:"/"Digest:" lines before the JSON, so skip to it. Chart
-# downloads from GitHub releases fail transiently on runners (seen: HTTP 618) and
-# helm does not retry them, so retry fetch errors only; other errors fail at once.
+# Each attempt starts in an empty directory, so a partial download never blocks the next.
+pull_chart() { # REF VERSION REPO NAME
+  local tmp="$WORK/pull-$4"
+  rm -rf "$tmp" && mkdir -p "$tmp"
+  helm pull "$1" --version "$2" ${3:+--repo "$3"} --untar --untardir "$tmp" && mv "$tmp/$4" "$CACHE/charts/$4"
+}
+
+fetch_chart() { # CHART_REF VERSION [REPO_URL] — unpacked into $CACHE/charts/<name>
+  local name=${1##*/}
+  [ -d "$CACHE/charts/$name" ] || retry 5 20 pull_chart "$1" "$2" "${3:-}" "$name"
+}
+
+clone_suite() { # DIR
+  rm -rf "$1.tmp"
+  git clone -q https://github.com/kubernetes-sigs/ai-conformance "$1.tmp" && mv "$1.tmp" "$1"
+}
+
+fetch_suite() {
+  local dir="$CACHE/ai-conformance"
+  [ -d "$dir/.git" ] || retry 5 20 clone_suite "$dir"
+  git -C "$dir" checkout -q "$SUITE_SHA"
+  # Compiling the test binary downloads every module the run needs.
+  (cd "$dir" && retry 5 20 go test -c -o /dev/null ./test)
+  [ -x "$CACHE/bin/gotestsum" ] || GOBIN="$CACHE/bin" retry 5 20 go install "gotest.tools/gotestsum@$GOTESTSUM_VERSION"
+}
+
+fetch_deps() {
+  mkdir -p "$CACHE/manifests" "$CACHE/charts"
+  fetch_suite
+  fetch_file "https://github.com/cert-manager/cert-manager/releases/download/$CERT_MANAGER_VERSION/cert-manager.yaml" "$CACHE/manifests/cert-manager.yaml"
+  fetch_file "https://github.com/kubernetes-sigs/kueue/releases/download/$KUEUE_VERSION/manifests.yaml" "$CACHE/manifests/kueue.yaml"
+  fetch_file "https://github.com/kubernetes-sigs/gateway-api/releases/download/$GATEWAY_API_VERSION/standard-install.yaml" "$CACHE/manifests/gateway-api.yaml"
+  fetch_chart gpu-operator "$GPU_OPERATOR_VERSION" https://helm.ngc.nvidia.com/nvidia
+  fetch_chart oci://ghcr.io/kubeflow/charts/kubeflow-trainer "$KUBEFLOW_TRAINER_VERSION"
+  fetch_chart oci://cr.agentgateway.dev/charts/agentgateway-crds "$AGENTGATEWAY_VERSION"
+  fetch_chart oci://cr.agentgateway.dev/charts/agentgateway "$AGENTGATEWAY_VERSION"
+  fetch_chart kube-prometheus-stack "$KUBE_PROMETHEUS_STACK_VERSION" https://prometheus-community.github.io/helm-charts
+  fetch_chart prometheus-adapter "$PROMETHEUS_ADAPTER_VERSION" https://prometheus-community.github.io/helm-charts
+  du -sh "$CACHE/manifests" "$CACHE/charts"/*
+}
+
+# apply_manifest NAME — kubectl apply --server-side a manifest fetched into the cache
+apply_manifest() {
+  kubectl apply --server-side --force-conflicts -f "$CACHE/manifests/$1.yaml" >/dev/null
+}
+
+# helm_install RELEASE CHART_DIR ARGS... — helm upgrade --install from the cache,
+# logging one status line.
 helm_install() {
-  local release=$1 attempt out
-  for attempt in 1 2 3 4 5; do
-    if out=$(helm upgrade --install "$@" -o json 2>"$WORK/helm.err"); then
-      sed -n '/^{/,$p' <<<"$out" | jq -r --arg r "$release" '$r + " " + .info.status'
-      return 0
-    fi
-    cat "$WORK/helm.err" >&2
-    grep -qiE 'failed to (fetch|download)|unexpected status|connection reset|i/o timeout|TLS handshake' "$WORK/helm.err" || return 1
-    [ "$attempt" -eq 5 ] || { log "fetching chart $2 failed (attempt $attempt of 5); retrying in 30 s"; sleep 30; }
-  done
-  return 1
+  local release=$1
+  helm upgrade --install "$@" -o json | jq -r --arg r "$release" '$r + " " + .info.status'
 }
 
 # Prerequisites of the newer tests, as in the suite's test/e2e/setup.d. Each one
 # adds the go test flags that enable its test to SUITE_ARGS.
 
 install_cert_manager() {
-  apply_url "https://github.com/cert-manager/cert-manager/releases/download/$CERT_MANAGER_VERSION/cert-manager.yaml"
+  apply_manifest cert-manager
   kubectl -n cert-manager rollout status deployment cert-manager-webhook --timeout=5m
 }
 
@@ -194,8 +244,7 @@ install_cert_manager() {
 # Installed before Kueue: if Kueue starts before the TrainJob CRD exists, its
 # TrainJob webhook rejects every TrainJob (see the suite's 40-kubeflow-trainer.sh).
 install_kubeflow_trainer() {
-  helm_install kubeflow-trainer oci://ghcr.io/kubeflow/charts/kubeflow-trainer \
-    -n kubeflow-system --create-namespace --version "$KUBEFLOW_TRAINER_VERSION" \
+  helm_install kubeflow-trainer "$CACHE/charts/kubeflow-trainer" -n kubeflow-system --create-namespace \
     --set runtimes.defaultEnabled=true --wait --timeout 10m
   kubectl get crd trainjobs.trainer.kubeflow.org >/dev/null
   kubectl get clustertrainingruntime torch-distributed >/dev/null
@@ -206,7 +255,7 @@ kueue_active() {
 }
 
 install_kueue() {
-  apply_url "https://github.com/kubernetes-sigs/kueue/releases/download/$KUEUE_VERSION/manifests.yaml"
+  apply_manifest kueue
   kubectl -n kueue-system rollout status deployment kueue-controller-manager --timeout=5m
   wait_for 120 kubectl apply -f "$HERE/manifests/kueue-objects.yaml"
   wait_for 120 kueue_active
@@ -220,11 +269,9 @@ gateway_class_accepted() {
 
 # TestGatewayAPIInference.
 install_gateway() {
-  apply_url "https://github.com/kubernetes-sigs/gateway-api/releases/download/$GATEWAY_API_VERSION/standard-install.yaml"
-  helm_install agentgateway-crds oci://cr.agentgateway.dev/charts/agentgateway-crds \
-    -n agentgateway-system --create-namespace --version "$AGENTGATEWAY_VERSION"
-  helm_install agentgateway oci://cr.agentgateway.dev/charts/agentgateway \
-    -n agentgateway-system --version "$AGENTGATEWAY_VERSION" --wait --timeout 10m
+  apply_manifest gateway-api
+  helm_install agentgateway-crds "$CACHE/charts/agentgateway-crds" -n agentgateway-system --create-namespace
+  helm_install agentgateway "$CACHE/charts/agentgateway" -n agentgateway-system --wait --timeout 10m
   wait_for 120 kubectl apply -f "$HERE/manifests/gateway-class.yaml"
   wait_for 300 gateway_class_accepted
   SUITE_ARGS+=(-gateway-api-class="$GATEWAY_CLASS")
@@ -236,16 +283,13 @@ install_monitoring() {
   local gpus
   mkdir -p "$DEBUG/helm-values"
   cp "$HERE/manifests/kube-prometheus-stack-values.yaml" "$HERE/manifests/prometheus-adapter-values.yaml" "$DEBUG/helm-values/"
-  wait_for 120 helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update >/dev/null
-  helm_install kube-prometheus-stack prometheus-community/kube-prometheus-stack \
-    -n monitoring --create-namespace --version "$KUBE_PROMETHEUS_STACK_VERSION" \
+  helm_install kube-prometheus-stack "$CACHE/charts/kube-prometheus-stack" -n monitoring --create-namespace \
     -f "$HERE/manifests/kube-prometheus-stack-values.yaml" --wait --timeout 10m
   kubectl -n monitoring wait --for=condition=Available prometheus --all --timeout=5m
   SUITE_ARGS+=(-service-metrics-prometheus-service=monitoring/prometheus-operated:9090
     -service-metrics-scrape-labels=release=kube-prometheus-stack)
   kubectl apply -f "$HERE/manifests/hpa-podmonitor.yaml"
-  helm_install prometheus-adapter prometheus-community/prometheus-adapter \
-    -n monitoring --version "$PROMETHEUS_ADAPTER_VERSION" \
+  helm_install prometheus-adapter "$CACHE/charts/prometheus-adapter" -n monitoring \
     -f "$HERE/manifests/prometheus-adapter-values.yaml" --wait --timeout 10m
   kubectl wait apiservice/v1beta1.custom.metrics.k8s.io --for=condition=Available --timeout=5m
   gpus=$(kubectl get nodes -o json | jq '[.items[].status.allocatable["nvidia.com/gpu"] // "0" | tonumber] | add')
@@ -273,14 +317,12 @@ discover_exporters() {
 }
 
 run_suite() {
-  git clone -q https://github.com/kubernetes-sigs/ai-conformance "$WORK/ai-conformance"
-  git -C "$WORK/ai-conformance" checkout -q "$SUITE_SHA"
-  SUITE_SHA=$(git -C "$WORK/ai-conformance" rev-parse HEAD)
+  SUITE_SHA=$(git -C "$CACHE/ai-conformance" rev-parse HEAD)
   # -autoscaler-node-pool-label is left unset: the autoscaling test is skipped.
   printf '%s\n' "${SUITE_ARGS[@]}" >"$DEBUG/suite-args.txt"
   (
-    cd "$WORK/ai-conformance"
-    go run "gotest.tools/gotestsum@$GOTESTSUM_VERSION" \
+    cd "$CACHE/ai-conformance"
+    "$CACHE/bin/gotestsum" \
       --junitfile "$SUBMISSION/junit.xml" --jsonfile "$SUBMISSION/results.json" --format standard-verbose -- \
       ./test -v -timeout "$SUITE_TIMEOUT" \
       -kubeconfig="$KUBECONFIG" \
@@ -328,6 +370,8 @@ write_suite_json() {
   cat "$DEBUG/suite.json"
 }
 
+stage ai-fetch fetch_deps
+[ "$FETCH_ONLY" = n ] || exit 0
 stage ai-ensure-gpu ensure_gpu
 stage ai-cert-manager install_cert_manager
 stage ai-kubeflow-trainer install_kubeflow_trainer

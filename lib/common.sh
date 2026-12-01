@@ -81,6 +81,19 @@ wait_for() {
   done
 }
 
+# retry ATTEMPTS DELAY COMMAND... — run COMMAND until it succeeds, at most ATTEMPTS
+# times, DELAY seconds apart. For downloads: GitHub release assets and registries
+# fail transiently from CI runners.
+retry() {
+  local attempts=$1 delay=$2 i
+  shift 2
+  for ((i = 1; i <= attempts; i++)); do
+    "$@" && return 0
+    [ "$i" -eq "$attempts" ] || { log "attempt $i of $attempts failed: $*; retrying in ${delay}s"; sleep "$delay"; }
+  done
+  return 1
+}
+
 # write_env FILE KEY=VALUE... — write a sourceable env file (values single-quoted)
 write_env() {
   local file=$1 kv

@@ -4,6 +4,7 @@ Kubernetes AI Conformance, tested with [kubernetes-sigs/ai-conformance](https://
 
 Stages:
 
+0. Fetch (`--fetch-only`, run by `run.sh` before provisioning; skipped for anything already in the cache): the suite source at `SUITE_SHA` and its Go modules, gotestsum, the cert-manager, Kueue and Gateway API release manifests, and the Helm charts (GPU Operator, Kubeflow Trainer, agentgateway, kube-prometheus-stack, prometheus-adapter) unpacked into the cache. Each download is retried (`retry` in `lib/common.sh`, `curl --retry`); GitHub release downloads from CI runners do fail transiently (HTTP 618 has been seen). Nothing after this stage downloads a manifest or a chart.
 1. Ensure a GPU: skip when `nvidia.com/gpu` is already allocatable on every node in `GPU_NODES` (default: `GPU_NODE`), otherwise install the NVIDIA GPU Operator with `manifests/gpu-operator-values.yaml` and wait for capacity.
 2. Install the prerequisites of the suite's tests, as its own [`test/e2e/setup.d`](https://github.com/kubernetes-sigs/ai-conformance/tree/main/test/e2e/setup.d) does, at the versions pinned in `versions.env`:
 
