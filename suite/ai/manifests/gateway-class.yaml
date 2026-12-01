@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: 2026 Mirantis, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+# GatewayClass for TestGatewayAPIInference, as in the suite's
+# test/e2e/setup.d/50-agentgateway.sh: Gateways get ClusterIP Services, which
+# Pods can reach without a cloud load balancer.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayParameters
+metadata:
+  name: clusterip
+  namespace: agentgateway-system
+spec:
+  service:
+    spec:
+      type: ClusterIP
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: agentgateway-clusterip
+spec:
+  controllerName: agentgateway.dev/agentgateway
+  parametersRef:
+    group: agentgateway.dev
+    kind: AgentgatewayParameters
+    name: clusterip
+    namespace: agentgateway-system
