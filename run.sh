@@ -86,6 +86,8 @@ mkdir -p "$SUBMISSION" "$DEBUG"
 export TIMINGS="$DEBUG/timings.csv"
 : >"$TIMINGS"
 export KUBECONFIG="$OUT/kubeconfig"
+# Downloads the suite needs, fetched before provisioning (see suite/README.md).
+SUITE_CACHE=$(mktemp -d)
 
 GPU_NODE=''
 PRODUCT_VERSION=''
@@ -144,6 +146,7 @@ on_exit() {
     mv "$SUBMISSION" "$OUT/failed"
   fi
   rmdir "$SUBMISSION" 2>/dev/null
+  rm -rf "$SUITE_CACHE"
   print_summary
   [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ] || rc=1
   exit "$rc"
@@ -158,12 +161,26 @@ provision_up() {
   . "$OUT/cluster.env"
 }
 
+suite_args() {
+  [ -z "$SUITE_SHA_OVERRIDE" ] || printf '%s\n' --suite-sha "$SUITE_SHA_OVERRIDE"
+  printf '%s\n' --cache "$SUITE_CACHE"
+}
+
+# A download failure here costs no cluster.
+fetch_suite() {
+  local args
+  mapfile -t args < <(suite_args)
+  "$SUITE_RUNNER" --fetch-only "${args[@]}"
+}
+
 run_suite() {
-  local args=(--cluster-env "$OUT/cluster.env" --out "$OUT")
-  [ -z "$SUITE_SHA_OVERRIDE" ] || args+=(--suite-sha "$SUITE_SHA_OVERRIDE")
+  local args=(--cluster-env "$OUT/cluster.env" --out "$OUT") extra
+  mapfile -t extra < <(suite_args)
+  args+=("${extra[@]}")
   "$SUITE_RUNNER" "${args[@]}"
 }
 
 log "run $RUN_ID: product=$PRODUCT suite=$SUITE version=$VERSION profile=$PROFILE artifacts=$OUT"
+stage suite-fetch fetch_suite
 provision_up
 run_suite

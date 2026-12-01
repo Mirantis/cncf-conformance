@@ -31,7 +31,8 @@ while [ $# -gt 0 ]; do
   case "$1" in
   --cluster-env) CLUSTER_ENV=$2; shift 2 ;;
   --out) OUT=$2; shift 2 ;;
-  --suite-sha) shift 2 ;; # ai suite only; accepted so run.sh can pass it unconditionally
+  --suite-sha | --cache) shift 2 ;; # accepted so run.sh can pass them to every suite
+  --fetch-only) exit 0 ;;              # nothing to prefetch; Sonobuoy is downloaded with retries at run time
   -h | --help) print_usage; exit 0 ;;
   *) echo "Unknown argument: $1" >&2; print_usage >&2; exit 2 ;;
   esac

@@ -3,8 +3,11 @@
 One directory per CNCF program. Each contains a `run.sh` that takes the path to a `cluster.env` and an output directory:
 
 ```
-suite/<program>/run.sh --cluster-env DIR/cluster.env --out DIR
+suite/<program>/run.sh --cluster-env DIR/cluster.env --out DIR [--cache CACHE]
+suite/<program>/run.sh --fetch-only --cache CACHE
 ```
+
+`run.sh` calls `--fetch-only` first, before provisioning: the suite downloads everything it needs from the network into `CACHE`, with retries, so a download failure stops the run before a cluster exists. The run itself then installs only from `CACHE`. A suite with nothing to prefetch exits 0.
 
 Outputs:
 
