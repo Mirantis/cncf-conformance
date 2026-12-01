@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: 2026 Mirantis, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+# Scrapes the TestHPAAutoscaling workload, as in the suite's
+# test/e2e/setup.d/50-prometheus-adapter.sh.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: ai-conformance-hpa
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  namespaceSelector:
+    any: true
+  selector:
+    matchLabels:
+      ai-conformance.kubernetes.io/hpa-metric-source: "true"
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      interval: 15s

@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 Mirantis, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+# Prometheus for TestAIServiceMetrics and TestHPAAutoscaling, as in the suite's
+# test/e2e/setup.d/50-kube-prometheus-stack.sh.
+grafana:
+  enabled: false
+alertmanager:
+  enabled: false
+nodeExporter:
+  enabled: false
+kubeStateMetrics:
+  enabled: false

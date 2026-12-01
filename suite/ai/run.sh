@@ -16,12 +16,15 @@ print_usage() {
   cat <<USAGE
 Usage: $0 --cluster-env FILE --out DIR [--suite-sha SHA]
 
-Ensures a GPU is allocatable on GPU_NODE (installs the NVIDIA GPU Operator only
-if it is not), installs Kueue, runs the suite and writes
+Ensures a GPU is allocatable on every node in GPU_NODES (installs the NVIDIA GPU
+Operator only if it is not), installs the test prerequisites (cert-manager,
+Kubeflow Trainer, Kueue, Gateway API + agentgateway, kube-prometheus-stack,
+prometheus-adapter), runs the suite and writes
   DIR/submission/{junit.xml,results.json,e2e.log}
-  DIR/debug/{suite.json,helm-values/,cluster-state/}
+  DIR/debug/{suite.json,suite-args.txt,helm-values/,cluster-state/}
 
 Environment: GPU_READY_TIMEOUT seconds to wait for nvidia.com/gpu (default 1200)
+             SUITE_TIMEOUT go test -timeout (default 75m, as the suite's README advises)
 USAGE
 }
 
@@ -49,16 +52,23 @@ load_versions
 . "$CLUSTER_ENV"
 : "${KUBECONFIG:?cluster.env must set KUBECONFIG}"
 : "${GPU_NODE:?cluster.env must set GPU_NODE for the ai suite}"
+# Optional keys: every GPU node (default: GPU_NODE alone) and a sandboxed RuntimeClass.
+read -r -a GPU_NODE_LIST <<<"${GPU_NODES:-$GPU_NODE}"
+SANDBOX_RUNTIME_CLASS=${SANDBOX_RUNTIME_CLASS:-}
 export KUBECONFIG
 
 GPU_READY_TIMEOUT=${GPU_READY_TIMEOUT:-1200}
+SUITE_TIMEOUT=${SUITE_TIMEOUT:-75m}
 GANG_NAMESPACE=ai-conformance-gang-scheduling
 GANG_QUEUE=e2e-lq
+GATEWAY_CLASS=agentgateway-clusterip
+HPA_METRIC=ai_conformance_hpa_queue_depth
 SUBMISSION="$OUT/submission"
 DEBUG="$OUT/debug"
 WORK=$(mktemp -d)
 GPU_OPERATOR_STATE=''
 SUITE_RC=''
+SUITE_ARGS=()
 
 mkdir -p "$SUBMISSION" "$DEBUG"
 
@@ -69,6 +79,12 @@ collect_suite_state() {
   $k -n gpu-operator get pods -o wide >"$dir/gpu-operator-pods.txt" 2>&1 || true
   $k get clusterqueue,localqueue,resourceflavor -A >"$dir/kueue-objects.txt" 2>&1 || true
   $k -n "$GANG_NAMESPACE" get jobs,pods -o wide >"$dir/gang-namespace.txt" 2>&1 || true
+  $k get runtimeclass,gatewayclass >"$dir/classes.txt" 2>&1 || true
+  $k get apiservice v1beta1.custom.metrics.k8s.io >"$dir/custom-metrics-apiservice.txt" 2>&1 || true
+  local ns
+  for ns in cert-manager kubeflow-system kueue-system agentgateway-system monitoring; do
+    $k -n "$ns" get pods -o wide >"$dir/$ns-pods.txt" 2>&1 || true
+  done
   # Driver, toolkit, device plugin and validator logs: the only way to explain a
   # GPU that never became (or stopped being) allocatable once the VMs are gone.
   local pod
@@ -91,15 +107,21 @@ on_exit() {
 }
 trap 'on_exit $?' EXIT
 
+# gpu_capacity_is_one — every GPU node has exactly one allocatable nvidia.com/gpu
 gpu_capacity_is_one() {
-  [ "$(kubectl get node "$GPU_NODE" -o jsonpath='{.status.allocatable.nvidia\.com/gpu}' 2>/dev/null)" = 1 ]
+  local node
+  for node in "${GPU_NODE_LIST[@]}"; do
+    [ "$(kubectl get node "$node" -o jsonpath='{.status.allocatable.nvidia\.com/gpu}' 2>/dev/null)" = 1 ] || return 1
+  done
 }
 
 # The validator pod only becomes Ready once driver, toolkit, device plugin and a
-# CUDA workload have all been checked on the node.
+# CUDA workload have all been checked on the node; one per GPU node.
 gpu_validator_ready() {
-  kubectl -n gpu-operator get pods -l app=nvidia-operator-validator \
-    -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' 2>/dev/null | grep -q True
+  local ready
+  ready=$(kubectl -n gpu-operator get pods -l app=nvidia-operator-validator \
+    -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' 2>/dev/null | grep -c True)
+  [ "$ready" -ge "${#GPU_NODE_LIST[@]}" ]
 }
 
 # gpu_stable [validator] — allocatable can flap while the driver pod restarts;
@@ -117,21 +139,46 @@ gpu_stable() {
 ensure_gpu() {
   if gpu_capacity_is_one; then
     GPU_OPERATOR_STATE=preexisting
-    log "nvidia.com/gpu already allocatable on $GPU_NODE; skipping GPU Operator install"
-    gpu_stable || die "nvidia.com/gpu on $GPU_NODE is allocatable but not stable"
+    log "nvidia.com/gpu already allocatable on ${GPU_NODE_LIST[*]}; skipping GPU Operator install"
+    gpu_stable || die "nvidia.com/gpu on ${GPU_NODE_LIST[*]} is allocatable but not stable"
     return 0
   fi
   GPU_OPERATOR_STATE=installed
   mkdir -p "$DEBUG/helm-values"
   cp "$HERE/manifests/gpu-operator-values.yaml" "$DEBUG/helm-values/"
   helm repo add nvidia https://helm.ngc.nvidia.com/nvidia --force-update >/dev/null
-  helm upgrade --install gpu-operator nvidia/gpu-operator -n gpu-operator --create-namespace \
-    --version "$GPU_OPERATOR_VERSION" -f "$HERE/manifests/gpu-operator-values.yaml" -o json |
-    jq -r '"gpu-operator " + .info.status'
+  helm_install gpu-operator nvidia/gpu-operator -n gpu-operator --create-namespace \
+    --version "$GPU_OPERATOR_VERSION" -f "$HERE/manifests/gpu-operator-values.yaml"
   wait_for "$GPU_READY_TIMEOUT" gpu_capacity_is_one
   wait_for 300 gpu_validator_ready
-  gpu_stable validator || die "nvidia.com/gpu on $GPU_NODE did not stay allocatable for 30 s after the validator reported Ready"
+  gpu_stable validator || die "nvidia.com/gpu on ${GPU_NODE_LIST[*]} did not stay allocatable for 30 s after the validator reported Ready"
   kubectl -n gpu-operator get pods -o wide
+}
+
+# helm_install RELEASE CHART ARGS... — helm upgrade --install, logging one status line.
+# OCI pulls print "Pulled:"/"Digest:" lines before the JSON, so skip to it.
+helm_install() {
+  local release=$1
+  helm upgrade --install "$@" -o json | sed -n '/^{/,$p' | jq -r --arg r "$release" '$r + " " + .info.status'
+}
+
+# Prerequisites of the newer tests, as in the suite's test/e2e/setup.d. Each one
+# adds the go test flags that enable its test to SUITE_ARGS.
+
+install_cert_manager() {
+  kubectl apply --server-side -f "https://github.com/cert-manager/cert-manager/releases/download/$CERT_MANAGER_VERSION/cert-manager.yaml" >/dev/null
+  kubectl -n cert-manager rollout status deployment cert-manager-webhook --timeout=5m
+}
+
+# TestRobustCRDControllerOperation (its -operator default is kubeflow-trainer).
+# Installed before Kueue: if Kueue starts before the TrainJob CRD exists, its
+# TrainJob webhook rejects every TrainJob (see the suite's 40-kubeflow-trainer.sh).
+install_kubeflow_trainer() {
+  helm_install kubeflow-trainer oci://ghcr.io/kubeflow/charts/kubeflow-trainer \
+    -n kubeflow-system --create-namespace --version "$KUBEFLOW_TRAINER_VERSION" \
+    --set runtimes.defaultEnabled=true --wait --timeout 10m
+  kubectl get crd trainjobs.trainer.kubeflow.org >/dev/null
+  kubectl get clustertrainingruntime torch-distributed >/dev/null
 }
 
 kueue_active() {
@@ -143,6 +190,67 @@ install_kueue() {
   kubectl -n kueue-system rollout status deployment kueue-controller-manager --timeout=5m
   wait_for 120 kubectl apply -f "$HERE/manifests/kueue-objects.yaml"
   wait_for 120 kueue_active
+  SUITE_ARGS+=(-gang-scheduler-name=kueue -gang-scheduler-namespace="$GANG_NAMESPACE"
+    -gang-job-labels="kueue.x-k8s.io/queue-name=$GANG_QUEUE")
+}
+
+gateway_class_accepted() {
+  kubectl wait --for=condition=Accepted "gatewayclass/$GATEWAY_CLASS" --timeout=10s >/dev/null 2>&1
+}
+
+# TestGatewayAPIInference.
+install_gateway() {
+  kubectl apply --server-side --force-conflicts \
+    -f "https://github.com/kubernetes-sigs/gateway-api/releases/download/$GATEWAY_API_VERSION/standard-install.yaml" >/dev/null
+  helm_install agentgateway-crds oci://cr.agentgateway.dev/charts/agentgateway-crds \
+    -n agentgateway-system --create-namespace --version "$AGENTGATEWAY_VERSION"
+  helm_install agentgateway oci://cr.agentgateway.dev/charts/agentgateway \
+    -n agentgateway-system --version "$AGENTGATEWAY_VERSION" --wait --timeout 10m
+  wait_for 120 kubectl apply -f "$HERE/manifests/gateway-class.yaml"
+  wait_for 300 gateway_class_accepted
+  SUITE_ARGS+=(-gateway-api-class="$GATEWAY_CLASS")
+}
+
+# TestAIServiceMetrics, and with two or more GPUs TestHPAAutoscaling (it holds
+# two accelerators at once).
+install_monitoring() {
+  local gpus
+  mkdir -p "$DEBUG/helm-values"
+  cp "$HERE/manifests/kube-prometheus-stack-values.yaml" "$HERE/manifests/prometheus-adapter-values.yaml" "$DEBUG/helm-values/"
+  helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update >/dev/null
+  helm_install kube-prometheus-stack prometheus-community/kube-prometheus-stack \
+    -n monitoring --create-namespace --version "$KUBE_PROMETHEUS_STACK_VERSION" \
+    -f "$HERE/manifests/kube-prometheus-stack-values.yaml" --wait --timeout 10m
+  kubectl -n monitoring wait --for=condition=Available prometheus --all --timeout=5m
+  SUITE_ARGS+=(-service-metrics-prometheus-service=monitoring/prometheus-operated:9090
+    -service-metrics-scrape-labels=release=kube-prometheus-stack)
+  kubectl apply -f "$HERE/manifests/hpa-podmonitor.yaml"
+  helm_install prometheus-adapter prometheus-community/prometheus-adapter \
+    -n monitoring --version "$PROMETHEUS_ADAPTER_VERSION" \
+    -f "$HERE/manifests/prometheus-adapter-values.yaml" --wait --timeout 10m
+  kubectl wait apiservice/v1beta1.custom.metrics.k8s.io --for=condition=Available --timeout=5m
+  gpus=$(kubectl get nodes -o json | jq '[.items[].status.allocatable["nvidia.com/gpu"] // "0" | tonumber] | add')
+  if [ "$gpus" -ge 2 ]; then
+    SUITE_ARGS+=(-hpa-custom-metric-name="$HPA_METRIC")
+  else
+    log "only $gpus allocatable nvidia.com/gpu; TestHPAAutoscaling needs 2 and will be skipped"
+  fi
+}
+
+# TestAcceleratorPerformanceMetrics: the DCGM exporter the GPU Operator deploys.
+# TestWorkloadSandboxing: the RuntimeClass the provisioner set up, if any.
+discover_exporters() {
+  local svc
+  svc=$(kubectl get svc -A -l app=nvidia-dcgm-exporter -o json | jq -r '.items[0] // empty | "\(.metadata.namespace) \(.metadata.name)"')
+  if [ -n "$svc" ]; then
+    SUITE_ARGS+=(-accelerator-metrics-namespace="${svc% *}" -accelerator-metrics-service-name="${svc#* }")
+  else
+    log "no DCGM exporter Service (label app=nvidia-dcgm-exporter); TestAcceleratorPerformanceMetrics will be skipped"
+  fi
+  if [ -n "$SANDBOX_RUNTIME_CLASS" ]; then
+    kubectl get runtimeclass "$SANDBOX_RUNTIME_CLASS" >/dev/null || die "RuntimeClass $SANDBOX_RUNTIME_CLASS from cluster.env does not exist"
+    SUITE_ARGS+=(-sandbox-runtime-class="$SANDBOX_RUNTIME_CLASS")
+  fi
 }
 
 run_suite() {
@@ -150,16 +258,16 @@ run_suite() {
   git -C "$WORK/ai-conformance" checkout -q "$SUITE_SHA"
   SUITE_SHA=$(git -C "$WORK/ai-conformance" rev-parse HEAD)
   # -autoscaler-node-pool-label is left unset: the autoscaling test is skipped.
+  printf '%s\n' "${SUITE_ARGS[@]}" >"$DEBUG/suite-args.txt"
   (
     cd "$WORK/ai-conformance"
     go run "gotest.tools/gotestsum@$GOTESTSUM_VERSION" \
       --junitfile "$SUBMISSION/junit.xml" --jsonfile "$SUBMISSION/results.json" --format standard-verbose -- \
-      ./test -v -timeout 30m \
+      ./test -v -timeout "$SUITE_TIMEOUT" \
       -kubeconfig="$KUBECONFIG" \
       -accelerator-type=nvidia \
       -allocation-mode=auto \
-      -gang-scheduler-namespace="$GANG_NAMESPACE" \
-      -gang-job-labels="kueue.x-k8s.io/queue-name=$GANG_QUEUE" \
+      "${SUITE_ARGS[@]}" \
       2>&1 | tee "$SUBMISSION/e2e.log" | { grep -E '^(=== RUN|--- (PASS|FAIL|SKIP)|PASS|FAIL|ok|DONE)' || true; }
     exit "${PIPESTATUS[0]}"
   ) || SUITE_RC=$?
@@ -181,20 +289,33 @@ write_suite_json() {
     --arg suite "$SUITE_SHA" \
     --arg gpu_state "$GPU_OPERATOR_STATE" --arg gpu_operator "$GPU_OPERATOR_VERSION" \
     --arg kueue "$KUEUE_VERSION" --arg gotestsum "$GOTESTSUM_VERSION" \
+    --argjson prerequisites "$(jq -n --arg cert_manager "$CERT_MANAGER_VERSION" \
+      --arg kubeflow_trainer "$KUBEFLOW_TRAINER_VERSION" --arg gateway_api "$GATEWAY_API_VERSION" \
+      --arg agentgateway "$AGENTGATEWAY_VERSION" --arg kube_prometheus_stack "$KUBE_PROMETHEUS_STACK_VERSION" \
+      --arg prometheus_adapter "$PROMETHEUS_ADAPTER_VERSION" '$ARGS.named')" \
+    --argjson args "$(jq -n '$ARGS.positional' --args -- "${SUITE_ARGS[@]}")" \
+    --arg sandbox "$SANDBOX_RUNTIME_CLASS" --argjson gpu_nodes "${#GPU_NODE_LIST[@]}" \
     --arg driver "${driver%%,*}" --arg gpu "$(echo "${driver#*,}" | xargs)" \
     --argjson rc "${SUITE_RC:-1}" --argjson tests "$tests" \
     '{
       program: "k8s-ai-conformance",
       suite: {repo: "https://github.com/kubernetes-sigs/ai-conformance", sha: $suite},
       gpu_operator: {state: $gpu_state, chart: $gpu_operator}, kueue: $kueue, gotestsum: $gotestsum,
-      nvidia_driver: $driver, gpu: $gpu, allocation_mode: "device-plugin",
+      prerequisites: $prerequisites, suite_args: $args,
+      nvidia_driver: $driver, gpu: $gpu, gpu_nodes: $gpu_nodes, allocation_mode: "device-plugin",
+      sandbox_runtime_class: (if $sandbox == "" then null else $sandbox end),
       exit_code: $rc, tests: $tests
     }' >"$DEBUG/suite.json"
   cat "$DEBUG/suite.json"
 }
 
 stage ai-ensure-gpu ensure_gpu
+stage ai-cert-manager install_cert_manager
+stage ai-kubeflow-trainer install_kubeflow_trainer
 stage ai-kueue install_kueue
+stage ai-gateway install_gateway
+stage ai-monitoring install_monitoring
+stage ai-discover discover_exporters
 stage ai-suite run_suite || true
 stage ai-suite-json write_suite_json
 [ "$SUITE_RC" -eq 0 ] || exit 1
