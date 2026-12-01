@@ -146,7 +146,7 @@ ensure_gpu() {
   GPU_OPERATOR_STATE=installed
   mkdir -p "$DEBUG/helm-values"
   cp "$HERE/manifests/gpu-operator-values.yaml" "$DEBUG/helm-values/"
-  helm repo add nvidia https://helm.ngc.nvidia.com/nvidia --force-update >/dev/null
+  wait_for 120 helm repo add nvidia https://helm.ngc.nvidia.com/nvidia --force-update >/dev/null
   helm_install gpu-operator nvidia/gpu-operator -n gpu-operator --create-namespace \
     --version "$GPU_OPERATOR_VERSION" -f "$HERE/manifests/gpu-operator-values.yaml"
   wait_for "$GPU_READY_TIMEOUT" gpu_capacity_is_one
@@ -165,10 +165,21 @@ apply_url() {
 }
 
 # helm_install RELEASE CHART ARGS... — helm upgrade --install, logging one status line.
-# OCI pulls print "Pulled:"/"Digest:" lines before the JSON, so skip to it.
+# OCI pulls print "Pulled:"/"Digest:" lines before the JSON, so skip to it. Chart
+# downloads from GitHub releases fail transiently on runners (seen: HTTP 618) and
+# helm does not retry them, so retry fetch errors only; other errors fail at once.
 helm_install() {
-  local release=$1
-  helm upgrade --install "$@" -o json | sed -n '/^{/,$p' | jq -r --arg r "$release" '$r + " " + .info.status'
+  local release=$1 attempt out
+  for attempt in 1 2 3 4 5; do
+    if out=$(helm upgrade --install "$@" -o json 2>"$WORK/helm.err"); then
+      sed -n '/^{/,$p' <<<"$out" | jq -r --arg r "$release" '$r + " " + .info.status'
+      return 0
+    fi
+    cat "$WORK/helm.err" >&2
+    grep -qiE 'failed to (fetch|download)|unexpected status|connection reset|i/o timeout|TLS handshake' "$WORK/helm.err" || return 1
+    [ "$attempt" -eq 5 ] || { log "fetching chart $2 failed (attempt $attempt of 5); retrying in 30 s"; sleep 30; }
+  done
+  return 1
 }
 
 # Prerequisites of the newer tests, as in the suite's test/e2e/setup.d. Each one
@@ -225,7 +236,7 @@ install_monitoring() {
   local gpus
   mkdir -p "$DEBUG/helm-values"
   cp "$HERE/manifests/kube-prometheus-stack-values.yaml" "$HERE/manifests/prometheus-adapter-values.yaml" "$DEBUG/helm-values/"
-  helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update >/dev/null
+  wait_for 120 helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update >/dev/null
   helm_install kube-prometheus-stack prometheus-community/kube-prometheus-stack \
     -n monitoring --create-namespace --version "$KUBE_PROMETHEUS_STACK_VERSION" \
     -f "$HERE/manifests/kube-prometheus-stack-values.yaml" --wait --timeout 10m
