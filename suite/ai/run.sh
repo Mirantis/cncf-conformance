@@ -155,6 +155,15 @@ ensure_gpu() {
   kubectl -n gpu-operator get pods -o wide
 }
 
+# apply_url URL — kubectl apply --server-side a release manifest, downloaded with
+# retries first: kubectl reads URLs once, and GitHub release downloads sometimes
+# fail transiently (seen: HTTP 618 for the cert-manager manifest on a runner).
+apply_url() {
+  local file="$WORK/manifest-$RANDOM.yaml"
+  curl --proto '=https' --tlsv1.2 --retry 5 --retry-all-errors -sSfLo "$file" "$1"
+  kubectl apply --server-side --force-conflicts -f "$file" >/dev/null
+}
+
 # helm_install RELEASE CHART ARGS... — helm upgrade --install, logging one status line.
 # OCI pulls print "Pulled:"/"Digest:" lines before the JSON, so skip to it.
 helm_install() {
@@ -166,7 +175,7 @@ helm_install() {
 # adds the go test flags that enable its test to SUITE_ARGS.
 
 install_cert_manager() {
-  kubectl apply --server-side -f "https://github.com/cert-manager/cert-manager/releases/download/$CERT_MANAGER_VERSION/cert-manager.yaml" >/dev/null
+  apply_url "https://github.com/cert-manager/cert-manager/releases/download/$CERT_MANAGER_VERSION/cert-manager.yaml"
   kubectl -n cert-manager rollout status deployment cert-manager-webhook --timeout=5m
 }
 
@@ -186,7 +195,7 @@ kueue_active() {
 }
 
 install_kueue() {
-  kubectl apply --server-side -f "https://github.com/kubernetes-sigs/kueue/releases/download/$KUEUE_VERSION/manifests.yaml" >/dev/null
+  apply_url "https://github.com/kubernetes-sigs/kueue/releases/download/$KUEUE_VERSION/manifests.yaml"
   kubectl -n kueue-system rollout status deployment kueue-controller-manager --timeout=5m
   wait_for 120 kubectl apply -f "$HERE/manifests/kueue-objects.yaml"
   wait_for 120 kueue_active
@@ -200,8 +209,7 @@ gateway_class_accepted() {
 
 # TestGatewayAPIInference.
 install_gateway() {
-  kubectl apply --server-side --force-conflicts \
-    -f "https://github.com/kubernetes-sigs/gateway-api/releases/download/$GATEWAY_API_VERSION/standard-install.yaml" >/dev/null
+  apply_url "https://github.com/kubernetes-sigs/gateway-api/releases/download/$GATEWAY_API_VERSION/standard-install.yaml"
   helm_install agentgateway-crds oci://cr.agentgateway.dev/charts/agentgateway-crds \
     -n agentgateway-system --create-namespace --version "$AGENTGATEWAY_VERSION"
   helm_install agentgateway oci://cr.agentgateway.dev/charts/agentgateway \
